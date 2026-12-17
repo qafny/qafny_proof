@@ -4360,10 +4360,629 @@ Qed.
 
 
 
+(** PURENESS  **)
+
+
+(* ================================================================ *)
+(* Part 1: Conjunction in the ACTUAL target assertion representation.  *)
+(* ================================================================ *)
+
+Lemma qp_pureness_model_app : forall (P R : cpredr) (s : state),
+  model (P ++ R) s <-> model P s /\ model R s.
+Proof.
+  intros P R s. unfold model. split.
+  - intro H. split.
+    + intros b Hb. apply H. apply in_or_app. left. exact Hb.
+    + intros b Hb. apply H. apply in_or_app. right. exact Hb.
+  - intros [HP HR] b Hb. apply in_app_iff in Hb.
+    destruct Hb as [Hb | Hb].
+    + exact (HP b Hb).
+    + exact (HR b Hb).
+Qed.
+
+Lemma qp_pureness_trans_qpred_app : forall (E : aenv) (P R : qpred),
+  trans_qpred E (P ++ R) = trans_qpred E P ++ trans_qpred E R.
+Proof.
+  intros E P. induction P as [|[sv se] P IH]; intro R.
+  - reflexivity.
+  - destruct sv; cbn [trans_qpred]; try rewrite IH; try reflexivity.
+all: simpl.
+all: try (
+  match goal with
+  | |- context [trans_locus ?l] =>
+      destruct (trans_locus l) as [[name idx] |]
+  end
+).
+all: simpl; rewrite IH; reflexivity.
+    all: match goal with
+         | |- context [trans_locus ?l] =>
+             destruct (trans_locus l) as [[name idx] |]
+         end.
+Qed.
+
+
+Lemma qp_pureness_trans_split : forall E W P R s,
+  model (trans E W (P ++ R)) s <->
+  model (trans E W P) s /\ model (trans_qpred E R) s.
+Proof.
+  intros E W P R s. unfold trans.
+  rewrite qp_pureness_trans_qpred_app.
+  rewrite app_assoc.
+  apply qp_pureness_model_app.
+Qed.
+
+
+Theorem qp_pureness_translated_hoare : forall E E' W W' P P' R c,
+  hoare_valid (trans E W (P ++ R)) c (trans E' W' (P' ++ R)) <->
+  valid
+    (fun s => model (trans E W P) s /\ model (trans_qpred E R) s)
+    c
+    (fun t => model (trans E' W' P') t /\ model (trans_qpred E' R) t).
+Proof.
+  intros E E' W W' P P' R c.
+  unfold hoare_valid, valid. split.
+  - intros H fuel s t Hpre Hexec.
+    apply (proj1 (qp_pureness_trans_split E' W' P' R t)).
+    apply (H fuel s t).
+    + exact (proj2 (qp_pureness_trans_split E W P R s) Hpre).
+    + exact Hexec.
+  - intros H fuel s t Hpre Hexec.
+    apply (proj2 (qp_pureness_trans_split E' W' P' R t)).
+    apply (H fuel s t).
+    + exact (proj1 (qp_pureness_trans_split E W P R s) Hpre).
+    + exact Hexec.
+Qed.
+
+
+Fixpoint qp_pureness_actual_reads (P : qpred) : list var :=
+  match P with
+  | (SV l, se) :: rest =>
+      match trans_locus l with
+      | Some (name, idx) => Array name idx :: qp_pureness_actual_reads rest
+      | None => qp_pureness_actual_reads rest
+      end
+  | (_, _) :: rest => qp_pureness_actual_reads rest
+  | [] => []
+  end.
+
+Lemma qp_pureness_model_cons : forall b P s,
+  model (b :: P) s <-> eval_cbexp s b = true /\ model P s.
+Proof.
+  intros b P s. unfold model. split.
+  - intro H. split.
+    + apply H. left. reflexivity.
+    + intros b' Hb'. apply H. right. exact Hb'.
+  - intros [Hb HP] b' Hb'. destruct Hb' as [E|Hin].
+    + subst b'. exact Hb.
+    + exact (HP b' Hin).
+Qed.
+
+Lemma qp_pureness_model_local : forall E P s t,
+  (forall v, In v (qp_pureness_actual_reads P) ->
+     s v = t v) ->
+  (model (trans_qpred E P) s <->
+   model (trans_qpred E P) t).
+Proof.
+  intros E P.
+  induction P as [|[sv se] P IH];
+    intros s t Hread.
+
+  - cbn [trans_qpred].
+    unfold model.
+    split; intros H b Hb; inversion Hb.
+
+  - destruct sv as [l | b sv1 sv2 | n b sv | x n rv sv];
+      cbn [trans_qpred qp_pureness_actual_reads] in *.
+
+    + destruct (trans_locus l) as [[name idx] |]
+        eqn:Hloc.
+
+      * try rewrite Hloc in Hread.
+
+        assert (Heq : s (Array name idx) =
+                      t (Array name idx)).
+        {
+          apply Hread.
+          left. reflexivity.
+        }
+
+        assert (Hrest :
+          forall v, In v (qp_pureness_actual_reads P) ->
+            s v = t v).
+        {
+          intros v Hv.
+          apply Hread.
+          right. exact Hv.
+        }
+
+        repeat rewrite qp_pureness_model_cons.
+        cbn [eval_cbexp eval].
+        rewrite Heq.
+        pose proof (IH s t Hrest) as Hlocal.
+        tauto.
+
+      * try rewrite Hloc in Hread.
+        apply IH.
+        exact Hread.
+
+    + apply IH. exact Hread.
+    + apply IH. exact Hread.
+    + apply IH. exact Hread.
+Qed.
+
+
+Definition qp_pureness_confined (writes : list var) (c : cmd) : Prop :=
+  forall fuel s t, exec fuel c s = Some t ->
+    forall v, ~ In v writes -> s v = t v.
+
+Theorem qp_pureness_translated_frame_preserved : forall E R writes c fuel s t,
+  qp_pureness_confined writes c ->
+  (forall v, In v (qp_pureness_actual_reads R) -> ~ In v writes) ->
+  exec fuel c s = Some t -> model (trans_qpred E R) s ->
+  model (trans_qpred E R) t.
+Proof.
+  intros E R writes c fuel s t Hconf Hdisj Hex Hpre.
+  assert (Hagree : forall v, In v (qp_pureness_actual_reads R) -> s v = t v).
+  { intros v Hv. apply (Hconf fuel s t Hex v). exact (Hdisj v Hv). }
+  exact (proj1 (qp_pureness_model_local E R s t Hagree) Hpre).
+Qed.
+
+Theorem qp_pureness_translated_frame_rule : forall E W W' P P' R writes c,
+  qp_pureness_confined writes c ->
+  (forall v, In v (qp_pureness_actual_reads R) -> ~ In v writes) ->
+  hoare_valid (trans E W P) c (trans E W' P') ->
+  hoare_valid (trans E W (P ++ R)) c (trans E W' (P' ++ R)).
+Proof.
+  intros E W W' P P' R writes c Hconf Hdisj Htr.
+  intros fuel s t Hpre Hex.
+  destruct (proj1 (qp_pureness_trans_split E W P R s) Hpre) as [HP HR].
+  apply (proj2 (qp_pureness_trans_split E W' P' R t)). split.
+  - exact (Htr fuel s t HP Hex).
+  - exact (qp_pureness_translated_frame_preserved E R writes c fuel s t
+      Hconf Hdisj Hex HR).
+Qed.
+
+(* ================================================================ *)
+(* Part 2: Physical disjointness of the original Qafny type_map.      *)
+(* ================================================================ *)
+
+Definition qp_pureness_cell := (BasicUtility.var * nat)%type.
+
+Definition qp_pureness_ground_locus (l : locus) : Prop :=
+  l <> [] /\
+  forall fragment, In fragment l ->
+    exists x lo hi, fragment = (x, BNum lo, BNum hi) /\ lo < hi.
+
+Definition qp_pureness_locus_cells (l : locus) : list qp_pureness_cell :=
+  flat_map
+    (fun r => match r with
+      | (x, BNum lo, BNum hi) => map (fun i => (x, i)) (seq lo (hi - lo))
+      | _ => []
+      end) l.
+
+Definition qp_pureness_type_cells (T : type_map) : list qp_pureness_cell :=
+  flat_map (fun entry => qp_pureness_locus_cells (fst entry)) T.
+
+
+Definition qp_pureness_wf (T : type_map) : Prop :=
+  Forall qp_pureness_ground_locus (map fst T) /\
+  NoDup (qp_pureness_type_cells T).
+
+Definition qp_pureness_disjoint (T D : type_map) : Prop :=
+  forall cell, In cell (qp_pureness_type_cells T) ->
+               ~ In cell (qp_pureness_type_cells D).
+
+Lemma qp_pureness_cells_app : forall (T D : type_map),
+  qp_pureness_type_cells (T ++ D) =
+  qp_pureness_type_cells T ++ qp_pureness_type_cells D.
+Proof.
+  intros T D. unfold qp_pureness_type_cells.
+  induction T as [|entry T IH].
+  - reflexivity.
+  - simpl. rewrite IH, app_assoc. reflexivity.
+Qed.
+
+Lemma qp_pureness_nodup_app_disjoint : forall (A : Type) (xs ys : list A),
+  NoDup (xs ++ ys) -> forall a, In a xs -> ~ In a ys.
+Proof.
+  intros A xs. induction xs as [|x xs IH]; intros ys Hnd a Hx Hy.
+  - inversion Hx.
+  - simpl in Hnd. inversion Hnd as [|x0 tail Hnot Htail]; subst.
+    destruct Hx as [H | H].
+    + subst a. apply Hnot. apply in_or_app. right. exact Hy.
+    + exact (IH ys Htail a H Hy).
+Qed.
+
+Theorem qp_pureness_wf_implies_disjoint : forall T D,
+  qp_pureness_wf (T ++ D) -> qp_pureness_disjoint T D.
+Proof.
+  intros T D [_ Hnd]. unfold qp_pureness_disjoint.
+  rewrite qp_pureness_cells_app in Hnd.
+  exact (qp_pureness_nodup_app_disjoint qp_pureness_cell
+           (qp_pureness_type_cells T) (qp_pureness_type_cells D) Hnd).
+Qed.
+
+Theorem qp_pureness_typed_translation : forall E T D W P R s,
+  qpred_check T P -> qpred_check D R ->
+  qp_pureness_wf (T ++ D) ->
+  qp_pureness_disjoint T D /\
+  (model (trans E W (P ++ R)) s <->
+   model (trans E W P) s /\ model (trans_qpred E R) s).
+Proof.
+  intros E T D W P R s HP HR Hwf. split.
+  - exact (qp_pureness_wf_implies_disjoint T D Hwf).
+  - exact (qp_pureness_trans_split E W P R s).
+Qed.
+
+(* ================================================================ *)
+(* Part 3: The existing translator's aliasing problem and repair goal. *)
+(* ================================================================ *)
+
+
+Theorem qp_pureness_current_name_collision :
+  forall (x y : BasicUtility.var) (i : nat),
+    x <> y ->
+    trans_locus (cons (x, BNum i, BNum (S i)) nil) =
+    trans_locus (cons (y, BNum i, BNum (S i)) nil).
+Proof.
+  intros x y i Hneq.
+  unfold trans_locus, var_to_string.
+  reflexivity.
+Qed.
+
+Definition qp_pureness_name_injective
+    (name_of : BasicUtility.var -> string) : Prop :=
+  forall x y, name_of x = name_of y -> x = y.
+
+Definition qp_pureness_cell_address
+    (name_of : BasicUtility.var -> string) (cell : qp_pureness_cell) : var :=
+  Array (name_of (fst cell)) (snd cell).
+
+Lemma qp_pureness_cell_address_injective : forall name_of,
+  qp_pureness_name_injective name_of ->
+  forall c d,
+    qp_pureness_cell_address name_of c =
+    qp_pureness_cell_address name_of d ->
+    c = d.
+Proof.
+  intros name_of Hname [x i] [y j] Heq.
+
+  unfold qp_pureness_cell_address in Heq.
+  simpl in Heq.
+
+  assert (Hxy : name_of x = name_of y)
+    by congruence.
+
+  assert (Hij : i = j)
+    by congruence.
+
+  unfold qp_pureness_name_injective in Hname.
+  apply Hname in Hxy.
+
+  subst y.
+  subst j.
+  reflexivity.
+Qed.
+
+
+Definition qp_pureness_target_cells name_of (T : type_map) : list var :=
+  map (qp_pureness_cell_address name_of) (qp_pureness_type_cells T).
+
+Theorem qp_pureness_correct_naming_preserves_disjointness :
+  forall name_of T D,
+    qp_pureness_name_injective name_of ->
+    qp_pureness_wf (T ++ D) ->
+    forall a, In a (qp_pureness_target_cells name_of T) ->
+             ~ In a (qp_pureness_target_cells name_of D).
+Proof.
+  intros name_of T D Hname Hwf a HT HD.
+  unfold qp_pureness_target_cells in HT, HD.
+  apply in_map_iff in HT. apply in_map_iff in HD.
+  destruct HT as [c [Hc Hcin]].
+  destruct HD as [d [Hd Hdin]].
+  assert (Hcd : c = d).
+  { apply (qp_pureness_cell_address_injective name_of Hname c d).
+    rewrite Hc, Hd. reflexivity. }
+  subst d.
+  exact (qp_pureness_wf_implies_disjoint T D Hwf c Hcin Hdin).
+Qed.
 
 
 
+(* ================================================================ *)
+(* 1. Why the original typing judgment alone is insufficient.       *)
+(* ================================================================ *)
 
+Definition qp_source_one_cell (x : BasicUtility.var) : type_map :=
+  cons (cons (x, BNum 0, BNum 1) nil, TNor) nil.
+
+Lemma qp_source_one_cell_contains : forall x,
+  In (x, 0%nat) (qp_pureness_type_cells (qp_source_one_cell x)).
+Proof.
+  intro x.
+  change (In (x, 0%nat) (cons (x, 0%nat) nil)).
+  left. reflexivity.
+Qed.
+
+(* The actual sub_ses/skip_ses constructors type skip in ANY context. *)
+Lemma qp_source_skip_any_context : forall rmax q env T,
+  @locus_system rmax q env T PSKIP T.
+Proof.
+  intros rmax q env T.
+  exact (@sub_ses rmax q env PSKIP nil nil T
+           (@skip_ses rmax q env)).
+Qed.
+
+Theorem qp_source_raw_typing_not_sufficient :
+  forall (rmax : nat) (q : atype) (env : aenv)
+         (x : BasicUtility.var),
+    exists T,
+      @locus_system rmax q env T PSKIP T /\
+      ~ qp_pureness_wf T.
+Proof.
+  intros rmax q env x.
+  exists (qp_source_one_cell x ++ qp_source_one_cell x).
+  split.
+  - apply qp_source_skip_any_context.
+  - intro Hwf.
+    pose proof
+      (qp_pureness_wf_implies_disjoint
+         (qp_source_one_cell x)
+         (qp_source_one_cell x) Hwf) as Hdis.
+    unfold qp_pureness_disjoint in Hdis.
+    exact (Hdis (x, 0%nat)
+             (qp_source_one_cell_contains x)
+             (qp_source_one_cell_contains x)).
+Qed.
+
+
+(* ================================================================ *)
+(* 2. The guarded source typing / frame rule.                       *)
+(* ================================================================ *)
+
+Definition qp_source_frame_typing
+    (rmax : nat) (q : atype) (env : aenv)
+    (T U D : type_map) (e : pexp) : Prop :=
+  @locus_system rmax q env T e U /\
+  simple_tenv T /\
+  qp_pureness_wf (T ++ D) /\
+  qp_pureness_wf (U ++ D).
+
+Theorem qp_source_guarded_sub_ses :
+  forall rmax q env T U D e,
+    qp_source_frame_typing rmax q env T U D e ->
+    @locus_system rmax q env (T ++ D) e (U ++ D) /\
+    qp_pureness_disjoint T D /\
+    qp_pureness_disjoint U D.
+Proof.
+  intros rmax q env T U D e [Htype [Hs [Hpre Hpost]]].
+  split.
+  - exact (@sub_ses rmax q env e T U D Htype).
+  - split.
+    + exact (qp_pureness_wf_implies_disjoint T D Hpre).
+    + exact (qp_pureness_wf_implies_disjoint U D Hpost).
+Qed.
+
+(* ================================================================ *)
+(* 3. Transfer context disjointness to the ORIGINAL quantum states. *)
+(* ================================================================ *)
+
+Definition qp_source_state_cells (qs : qstate) : list qp_pureness_cell :=
+  List.flat_map qp_pureness_locus_cells (dom qs).
+
+Definition qp_source_states_disjoint (s1 s2 : qstate) : Prop :=
+  forall cell, In cell (qp_source_state_cells s1) ->
+               ~ In cell (qp_source_state_cells s2).
+
+Lemma qp_source_type_cells_dom : forall T,
+  qp_pureness_type_cells T =
+    List.flat_map qp_pureness_locus_cells (dom T).
+Proof.
+  induction T as [|[l ty] T IH].
+  - reflexivity.
+  - rewrite LocusProof.dom_con.
+    change (qp_pureness_locus_cells l ++ qp_pureness_type_cells T =
+            qp_pureness_locus_cells l ++
+              List.flat_map qp_pureness_locus_cells (dom T)).
+    now rewrite IH.
+Qed.
+
+Lemma qp_source_state_cells_typed : forall T qs,
+  env_state_eq T qs ->
+  qp_source_state_cells qs = qp_pureness_type_cells T.
+Proof.
+  intros T qs H.
+  unfold qp_source_state_cells.
+  rewrite <- (LocusProof.env_state_eq_dom T qs H).
+  symmetry. apply qp_source_type_cells_dom.
+Qed.
+
+Theorem qp_source_typed_states_disjoint : forall T D s1 s2,
+  qp_pureness_wf (T ++ D) ->
+  env_state_eq T s1 ->
+  env_state_eq D s2 ->
+  qp_source_states_disjoint s1 s2.
+Proof.
+  intros T D s1 s2 Hwf H1 H2.
+  unfold qp_source_states_disjoint.
+  rewrite (qp_source_state_cells_typed T s1 H1).
+  rewrite (qp_source_state_cells_typed D s2 H2).
+  exact (qp_pureness_wf_implies_disjoint T D Hwf).
+Qed.
+
+Lemma qp_source_dom_length : forall (A : Type) (xs : list (locus * A)),
+  List.length (dom xs) = List.length xs.
+Proof.
+  intros A xs.
+  induction xs as [|a xs IH].
+  - reflexivity.
+  - rewrite LocusProof.dom_con.
+    simpl. now rewrite IH.
+Qed.
+
+Lemma qp_source_state_pred_length : forall T qs P,
+  env_state_eq T qs ->
+  qpred_check T P ->
+  List.length qs = List.length P.
+Proof.
+  intros T qs P Hstate Hpred.
+  pose proof (LocusProof.env_state_eq_dom T qs Hstate) as Hdom.
+  apply (f_equal (@List.length locus)) in Hdom.
+  repeat rewrite qp_source_dom_length in Hdom.
+  pose proof (LocusProof.qpred_check_length_same T P Hpred) as Hlen.
+  exact (eq_trans (eq_sym Hdom) Hlen).
+Qed.
+
+(* ================================================================ *)
+(* 4. SOURCE-LEVEL conditional pureness (no classical translation). *)
+(* ================================================================ *)
+
+
+Lemma qp_source_qmodel_split : forall s1 s2 P R,
+  List.length s1 = List.length P ->
+  (qmodel (s1 ++ s2) (P ++ R) <->
+   qmodel s1 P /\ qmodel s2 R).
+Proof.
+  intros s1 s2 P R Hlen.
+  split.
+  - intro H.
+    split.
+    + exact (LocusProof.qmodel_shrink s1 s2 P R Hlen H).
+    + exact (LocusProof.qmodel_shrink_1 s1 s2 P R Hlen H).
+  - intros [HP HR].
+    exact (LocusProof.qmodel_combine s1 s2 P R HP HR).
+Qed.
+
+
+Theorem qp_source_conditional_pureness :
+  forall T D P R (W : LocusProof.cpred) (st : stack) s1 s2,
+    qp_pureness_wf (T ++ D) ->
+    env_state_eq T s1 ->
+    env_state_eq D s2 ->
+    qpred_check T P ->
+    qpred_check D R ->
+    qp_source_states_disjoint s1 s2 /\
+    (LocusProof.model (st, s1 ++ s2) (W, P ++ R) <->
+     LocusProof.model (st, s1) (W, P) /\ qmodel s2 R).
+Proof.
+  intros T D P R W st s1 s2 Hwf H1 H2 HP HR.
+  split.
+  - exact (qp_source_typed_states_disjoint T D s1 s2 Hwf H1 H2).
+  - pose proof (qp_source_state_pred_length T s1 P H1 HP) as Hlen.
+    pose proof (qp_source_qmodel_split s1 s2 P R Hlen) as Hsplit.
+    unfold LocusProof.model.
+    cbn [fst snd].
+    split.
+    + intros [HW HPR].
+      destruct (proj1 Hsplit HPR) as [HmodP HmodR].
+      split.
+      * split; assumption.
+      * exact HmodR.
+    + intros [[HW HmodP] HmodR].
+      split.
+      * exact HW.
+      * apply (proj2 Hsplit). split; assumption.
+Qed.
+
+(* ================================================================ *)
+(* 5. SOURCE operational frame preservation, using type_sem_local.   *)
+(* ================================================================ *)
+
+
+Definition qp_source_local_valid
+    (rmax : nat) (env : aenv) (T : type_map)
+    (W : LocusProof.cpred) (P : qpred)
+    (W' : LocusProof.cpred) (Q : qpred) (e : pexp) : Prop :=
+  forall (st : stack) (s1 : qstate) (out : LocusDef.state),
+    env_state_eq T s1 ->
+    LocusProof.model (st, s1) (W, P) ->
+    @qfor_sem rmax env (st, s1) e out ->
+    LocusProof.model out (W', Q).
+
+Theorem qp_source_conditional_frame_rule :
+  forall rmax q env T U D W W' P Q R e,
+    qp_source_frame_typing rmax q env T U D e ->
+    qpred_check T P ->
+    qpred_check U Q ->
+    qpred_check D R ->
+    qp_source_local_valid rmax env T W P W' Q e ->
+    forall (st : stack) (s1 s2 : qstate) (out : LocusDef.state),
+      env_state_eq T s1 ->
+      env_state_eq D s2 ->
+      LocusProof.model (st, s1 ++ s2) (W, P ++ R) ->
+      @qfor_sem rmax env (st, s1 ++ s2) e out ->
+      exists s1' : qstate,
+        snd out = s1' ++ s2 /\
+        env_state_eq U s1' /\
+        qp_source_states_disjoint s1' s2 /\
+        LocusProof.model out (W', Q ++ R).
+Proof.
+  intros rmax q env T U D W W' P Q R e
+    [Htype [Hsimple [Hwfpre Hwfpost]]] HP HQ HR Hvalid
+    st s1 s2 [st' qs'] H1 H2 Hmodel Hexec.
+  destruct (qp_source_conditional_pureness
+    T D P R W st s1 s2 Hwfpre H1 H2 HP HR)
+    as [Hdispre Hsplit].
+  destruct (proj1 Hsplit Hmodel) as [Hlocal Hframe].
+  destruct (@type_sem_local e rmax q env T U st s1 s2
+    (st', qs') Hsimple H1 Htype Hexec)
+    as [s1' [Hout [Hstep Htyped]]].
+  cbn [snd] in Hout.
+  subst qs'.
+  pose proof (Hvalid st s1 (st', s1') H1 Hlocal Hstep) as Hpost.
+  destruct (qp_source_conditional_pureness
+    U D Q R W' st' s1' s2 Hwfpost Htyped H2 HQ HR)
+    as [Hdispost Hjoin].
+  exists s1'.
+  split; [reflexivity |].
+  split; [exact Htyped |].
+  split; [exact Hdispost |].
+  apply (proj2 Hjoin).
+  split; assumption.
+Qed.
+
+(* ================================================================ *)
+(* 6. Guard the ORIGINAL syntactic Hoare frame constructor.           *)
+(* ================================================================ *)
+
+Theorem qp_source_guarded_triple_frame :
+  forall rmax q env T U D W W' P Q R e,
+    qp_source_frame_typing rmax q env T U D e ->
+    LocusProof.type_check_proof rmax q env T U (W, P) (W', Q) e ->
+    qpred_check D R ->
+    @triple rmax q env T (W, P) e (W', Q) ->
+    LocusProof.type_check_proof rmax q env (T ++ D) (U ++ D)
+      (W, P ++ R) (W', Q ++ R) e /\
+    @triple rmax q env (T ++ D) (W, P ++ R) e (W', Q ++ R) /\
+    qp_pureness_disjoint T D /\ qp_pureness_disjoint U D.
+Proof.
+  intros rmax q env T U D W W' P Q R e Hguard Hcheck HR Htr.
+  destruct (qp_source_guarded_sub_ses rmax q env T U D e Hguard)
+    as [Htyped [Hdispre Hdispost]].
+  pose proof Hcheck as Hlocalcheck.
+  unfold LocusProof.type_check_proof in Hcheck.
+  destruct Hcheck as [Hpre [Htype Hpost]].
+  unfold LocusProof.pred_check in Hpre, Hpost.
+  cbn [fst snd] in Hpre, Hpost.
+  destruct Hpre as [HW HP].
+  destruct Hpost as [HW' HQ].
+  split.
+  - unfold LocusProof.type_check_proof, LocusProof.pred_check.
+    cbn [fst snd].
+    split.
+    + split.
+      * exact HW.
+      * exact (LocusProof.qpred_check_combine T D P R HP HR).
+    + split.
+      * exact Htyped.
+      * split.
+        -- exact HW'.
+        -- exact (LocusProof.qpred_check_combine U D Q R HQ HR).
+  - split.
+    + exact (@triple_frame rmax q env T U D W W' P Q e R
+               Hlocalcheck Htr).
+    + split; assumption.
+Qed.
 
 
 
